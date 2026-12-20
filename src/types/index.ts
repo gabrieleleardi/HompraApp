@@ -111,6 +111,49 @@ export interface Cart {
   taxMode?:            TaxMode;  // 'NET' (imponibile + IVA) | 'GROSS' (IVA inclusa)
   minOrderCents?:      number;   // minimo ordine del cliente
   shippingCostCents?:  number;   // spese di spedizione se sotto minimo
+  // Classi di spedizione (server recente). Se presente, le spese si leggono da
+  // GET /cart/shipping invece di calcolarle qui.
+  shipping?:           ShippingConfig | null;
+}
+
+export interface ShippingConfig {
+  mode:             'GROUPED' | 'PER_CLASS';
+  groupedMinCents:  number;
+  groupedCostCents: number;
+  classes: Array<{
+    id:        string;
+    name:      string;
+    kind:      'THRESHOLD' | 'FIXED';
+    isDefault: boolean;
+    countsTowardGroupedMin: boolean;
+    minCents:  number;
+    costCents: number;
+  }>;
+}
+
+export interface ShippingMinCheck {
+  shippingClassId: string | null;
+  className:       string | null;  // null = minimo raggruppato
+  minCents:        number;
+  reachedCents:    number;
+  missingCents:    number;
+  underMin:        boolean;
+  costCents:       number;
+  blocked:         boolean;        // minimo non raggiunto e nessuna spesa → non inviabile
+}
+
+export interface CartShippingPreview {
+  config: ShippingConfig;
+  lines: Array<{
+    kind:            'SHIPPING_MIN' | 'SHIPPING_FIXED';
+    shippingClassId: string | null;
+    className:       string | null;
+    amountCents:     number;
+  }>;
+  checks:             ShippingMinCheck[];
+  blocked:            boolean;
+  isUnderMin:         boolean;
+  shippingTotalCents: number;
 }
 
 export type OrderStatus =

@@ -6,10 +6,11 @@ import {
 import { Ionicons }        from '@expo/vector-icons';
 import { useCart }         from '@/context/CartContext';
 import { checkout }        from '@/api/orders';
+import { getCartShipping } from '@/api/cart';
 import { getErrorMessage } from '@/api/client';
 import { useI18n }         from '@/i18n/I18nContext';
 import { COLORS, SPACING, RADIUS } from '@/constants';
-import type { Cart, CartItem, Availability, BuyerLocation } from '@/types';
+import type { Cart, CartItem, Availability, BuyerLocation, CartShippingPreview } from '@/types';
 import { pickDeliveryRulesForLocation } from '@/utils/deliveryDays';
 import {
   hasSaleMultiple,
@@ -433,6 +434,12 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
   const effectiveRules = pickDeliveryRulesForLocation(cart.deliveryRules, selectedLocationId);
   const [orderNote,       setOrderNote]       = useState('');
   const [acceptShipping,  setAcceptShipping]  = useState(false);
+  // Classi di spedizione: importo accettato (la spunta va rimessa se le spese
+  // cambiano) e anteprima calcolata dal server.
+  const [acceptedAmount,  setAcceptedAmount]  = useState<number | null>(null);
+  const [shippingPreview, setShippingPreview] = useState<CartShippingPreview | null>(null);
+  const [previewFailed,   setPreviewFailed]   = useState(false);
+  const [previewRetry,    setPreviewRetry]    = useState(0);
   const [loading,         setLoading]         = useState(false);
   const [error,           setError]           = useState('');
   const [success,         setSuccess]         = useState(false);
@@ -530,7 +537,50 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
   const hasMinOrder       = MIN_ORDER > 0;
   const hasShippingOption = SHIPPING  > 0;
   const belowMin          = hasMinOrder && subtotalAfterDiscount > 0 && subtotalAfterDiscount < MIN_ORDER;
-  const shipping          = (belowMin && hasShippingOption) ? SHIPPING : 0;
+
+  // ── Classi di spedizione ──
+  // Con un server recente (cart.shipping presente) le spese le calcola il
+  // server con la stessa logica del checkout: minimo raggruppato o per classe,
+  // costi fissi, merce già ordinata per la stessa data. Si richiedono a ogni
+  // cambio di data o di quantità.
+  const usesServerShipping = !!cart.shipping;
+  const itemsKey = cart.items.map((i) => `${i.productId}:${i.quantity}`).join(',');
+  useEffect(() => {
+    if (!usesServerShipping) return;
+    let cancelled = false;
+    setShippingPreview(null);
+    setPreviewFailed(false);
+    getCartShipping(cart.supplierId, deliveryDateIso || undefined)
+      .then((p) => { if (!cancelled) setShippingPreview(p); })
+      // Errore di rete: resta il calcolo locale, il checkout decide comunque.
+      .catch(() => { if (!cancelled) setPreviewFailed(true); });
+    return () => { cancelled = true; };
+  }, [usesServerShipping, cart.supplierId, deliveryDateIso, itemsKey, previewRetry]);
+
+  const sp = usesServerShipping ? shippingPreview : null;
+  // Minimi per classe o costi fissi: il calcolo locale non li conosce, quindi
+  // senza anteprima del server non si invia (si riprova). Con il solo minimo
+  // raggruppato il calcolo locale è identico a quello del server.
+  const needsServerShipping = !!cart.shipping && (
+    cart.shipping.mode === 'PER_CLASS' ||
+    cart.shipping.classes.some((c) => c.kind === 'FIXED' && c.costCents > 0)
+  );
+  const previewBlocked = previewFailed && needsServerShipping;
+  const previewPending = usesServerShipping && !shippingPreview && (!previewFailed || needsServerShipping);
+  // Righe spese: dal server se disponibili, altrimenti calcolo di sempre.
+  const shippingLines = sp
+    ? sp.lines.map((l, idx) => ({ key: `${l.kind}-${l.shippingClassId ?? 'g'}-${idx}`, label: l.className, amountCents: l.amountCents, fixed: l.kind === 'SHIPPING_FIXED' }))
+    : (belowMin && hasShippingOption ? [{ key: 'legacy', label: null as string | null, amountCents: SHIPPING, fixed: false }] : []);
+  const minChecks = sp
+    ? sp.checks.filter((c) => c.underMin)
+    : (belowMin
+        ? [{ shippingClassId: null, className: null, minCents: MIN_ORDER, reachedCents: subtotalAfterDiscount,
+             missingCents: Math.max(0, MIN_ORDER - subtotalAfterDiscount), underMin: true, costCents: SHIPPING, blocked: !hasShippingOption }]
+        : []);
+  const shipping          = shippingLines.reduce((s, l) => s + l.amountCents, 0);
+  const isBlocked         = minChecks.some((c) => c.blocked);
+  const needsAcceptance   = shipping > 0;
+  const hasAccepted       = sp ? acceptedAmount === shipping : acceptShipping;
   const total             = subtotalAfterDiscount + shipping;
 
   // Raggruppamento in 2 gruppi per la visualizzazione (split già calcolato
@@ -552,13 +602,14 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
       setShowDatePicker(true);
       return;
     }
-    if (belowMin && !hasShippingOption) {
+    if (previewPending) return;
+    if (isBlocked) {
       setError(
         t('mobile.cart.belowMinNoShipping', "Minimo d'ordine non raggiunto. Aggiungi prodotti per procedere.")
       );
       return;
     }
-    if (belowMin && hasShippingOption && !acceptShipping) {
+    if (needsAcceptance && !hasAccepted) {
       setError(t('mobile.cart.acceptShippingErr', 'Accetta le spese di consegna per procedere.'));
       return;
     }
@@ -684,15 +735,19 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
             );
           });
         })()}
-        {shipping > 0 && (
-          <View style={styles.summaryRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        {shippingLines.map((l) => (
+          <View key={l.key} style={styles.summaryRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1 }}>
               <Ionicons name="car-outline" size={13} color={COLORS.error} />
-              <Text style={[styles.summaryLabel, { color: COLORS.error }]}>{t('mobile.cart.shippingCost', 'Spese Consegna:')}</Text>
+              <Text style={[styles.summaryLabel, { color: COLORS.error, flexShrink: 1 }]}>
+                {l.label
+                  ? `${t('mobile.cart.shippingCost', 'Spese Consegna:').replace(/:\s*$/, '')} — ${l.label}:`
+                  : t('mobile.cart.shippingCost', 'Spese Consegna:')}
+              </Text>
             </View>
-            <Text style={[styles.summaryValue, { color: COLORS.error }]}>{f(shipping)}</Text>
+            <Text style={[styles.summaryValue, { color: COLORS.error }]}>{f(l.amountCents)}</Text>
           </View>
-        )}
+        ))}
         <View style={[styles.summaryRow, { marginTop: 4 }]}>
           <Text style={styles.totalLabel}>{t('mobile.cart.orderTotal', 'Totale Ordine')}</Text>
           <Text style={styles.totalValue}>{f(total)}</Text>
@@ -737,29 +792,49 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
         />
       </View>
 
-      {/* ── Warning minimo ordine ── */}
-      {belowMin && (
+      {/* ── Warning minimo ordine / spese (una riga per classe) ── */}
+      {(minChecks.length > 0 || needsAcceptance) && (
         <View style={styles.warningBox}>
-          <Text style={styles.warningText}>
-            {t('mobile.cart.minOrder', "Minimo d'ordine:")} <Text style={{ fontWeight: '700' }}>{f(MIN_ORDER)}</Text>.{'\n'}
-            {t('mobile.cart.missing', 'Mancano')} <Text style={{ fontWeight: '700' }}>{f(Math.max(0, MIN_ORDER - subtotalAfterDiscount))}</Text> {hasShippingOption
-              ? t('mobile.cart.forFreeShipping', 'per la spedizione gratuita.')
-              : t('mobile.cart.toReachMin', "per raggiungere il minimo d'ordine.")}
-          </Text>
-          {hasShippingOption && (
+          {minChecks.map((c, idx) => (
+            <Text key={`chk-${c.shippingClassId ?? 'g'}-${idx}`} style={[styles.warningText, { marginBottom: 6 }]}>
+              {c.className ? <Text style={{ fontWeight: '700' }}>{c.className}: </Text> : null}
+              {t('mobile.cart.minOrder', "Minimo d'ordine:")} <Text style={{ fontWeight: '700' }}>{f(c.minCents)}</Text>.{'\n'}
+              {c.blocked
+                ? t('mobile.cart.addAtLeast', 'Aggiungi articoli per almeno {{missing}} per procedere.').replace('{{missing}}', f(c.missingCents))
+                : <>{t('mobile.cart.missing', 'Mancano')} <Text style={{ fontWeight: '700' }}>{f(c.missingCents)}</Text> {t('mobile.cart.forFreeShipping', 'per la spedizione gratuita.')}</>}
+            </Text>
+          ))}
+          {shippingLines.filter((l) => l.fixed).map((l) => (
+            <Text key={`fx-${l.key}`} style={[styles.warningText, { marginBottom: 6 }]}>
+              {l.label ? <Text style={{ fontWeight: '700' }}>{l.label}: </Text> : null}
+              {t('mobile.cart.fixedPerDelivery', 'costo fisso per consegna')} <Text style={{ fontWeight: '700' }}>{f(l.amountCents)}</Text>.
+            </Text>
+          ))}
+          {needsAcceptance && !isBlocked && (
             <View style={styles.acceptRow}>
               <Switch
-                value={acceptShipping}
-                onValueChange={setAcceptShipping}
+                value={hasAccepted}
+                onValueChange={(v) => {
+                  setAcceptShipping(v);
+                  setAcceptedAmount(v ? shipping : null);
+                }}
                 trackColor={{ false: '#fecaca', true: COLORS.primary }}
-                thumbColor={acceptShipping ? '#fff' : '#f4f4f4'}
+                thumbColor={hasAccepted ? '#fff' : '#f4f4f4'}
               />
               <Text style={styles.acceptText}>
-                {t('mobile.cart.acceptShipping1', "Accetto l'addebito di")} <Text style={{ fontWeight: '700' }}>{f(SHIPPING)}</Text> {t('mobile.cart.acceptShipping2', "per le spese di consegna e confermo l'invio dell'ordine.")}
+                {t('mobile.cart.acceptShipping1', "Accetto l'addebito di")} <Text style={{ fontWeight: '700' }}>{f(shipping)}</Text> {t('mobile.cart.acceptShipping2', "per le spese di consegna e confermo l'invio dell'ordine.")}
               </Text>
             </View>
           )}
         </View>
+      )}
+
+      {previewBlocked && (
+        <TouchableOpacity style={styles.errorBox} onPress={() => setPreviewRetry((n) => n + 1)} activeOpacity={0.7}>
+          <Text style={styles.errorText}>
+            {t('mobile.cart.shippingPreviewErr', 'Impossibile calcolare le spese di consegna. Tocca per riprovare.')}
+          </Text>
+        </TouchableOpacity>
       )}
 
       {!!error && (
@@ -771,9 +846,9 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
       {/* ── Bottone conferma ── */}
       <View style={styles.submitWrap}>
         {(() => {
-          const blockedNoShipping  = belowMin && !hasShippingOption;
-          const blockedNotAccepted = belowMin && hasShippingOption && !acceptShipping;
-          const isDisabled = loading || blockedNoShipping || blockedNotAccepted;
+          const blockedNoShipping  = isBlocked;
+          const blockedNotAccepted = needsAcceptance && !hasAccepted;
+          const isDisabled = loading || previewPending || blockedNoShipping || blockedNotAccepted;
           const label = blockedNoShipping
             ? t('mobile.cart.minOrderNotReached', "Minimo d'ordine non raggiunto")
             : blockedNotAccepted

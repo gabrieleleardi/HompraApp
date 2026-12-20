@@ -1,5 +1,17 @@
 import { apiClient } from './client';
-import type { CartResponse } from '@/types';
+import type { CartResponse, CartShippingPreview } from '@/types';
+
+/**
+ * Spese di consegna del carrello calcolate dal server (stessa logica del
+ * checkout): minimo raggruppato o per classe, costi fissi, merce già ordinata
+ * per la stessa data.
+ */
+export async function getCartShipping(supplierId: string, deliveryDate?: string): Promise<CartShippingPreview> {
+  const { data } = await apiClient.get<CartShippingPreview>('/cart/shipping', {
+    params: deliveryDate ? { supplierId, deliveryDate } : { supplierId },
+  });
+  return data;
+}
 
 export async function getCart(supplierId?: string): Promise<CartResponse> {
   const { data } = await apiClient.get<CartResponse>('/cart', {
