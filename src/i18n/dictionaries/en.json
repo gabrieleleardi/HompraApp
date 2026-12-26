@@ -1133,6 +1133,7 @@
       "addAtLeast": "Add items worth at least {{missing}} to proceed.",
       "fixedPerDelivery": "fixed charge per delivery",
       "shippingPreviewErr": "Couldn't calculate delivery fees. Tap to try again.",
+      "supplierClosedErr": "The supplier is closed on the selected date. Please choose another delivery day.",
       "selectDateErr": "Select a delivery date to proceed.",
       "acceptShippingBtn": "Accept charges to proceed",
       "acceptShippingFull": "I accept the charge of {{amount}} for shipping and confirm the order.",
@@ -1142,6 +1143,7 @@
         "title": "Delivery Date",
         "confirm": "Confirm",
         "selectDate": "Select a date",
+        "closed": "Supplier closed",
         "months": [
           "January",
           "February",

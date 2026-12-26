@@ -12,6 +12,7 @@ import { useI18n }         from '@/i18n/I18nContext';
 import { COLORS, SPACING, RADIUS } from '@/constants';
 import type { Cart, CartItem, Availability, BuyerLocation, CartShippingPreview } from '@/types';
 import { pickDeliveryRulesForLocation } from '@/utils/deliveryDays';
+import { isSupplierClosed, type SupplierClosure } from '@/utils/closures';
 import {
   hasSaleMultiple,
   snapQuantityToMultiple,
@@ -248,12 +249,13 @@ const DAYS_HDR  = ['Lu','Ma','Me','Gi','Ve','Sa','Do'];
 const WEEKDAY_MAP: Record<string, number> = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
 const WEEKDAY_REVERSE = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
 
-function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }: {
+function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules, closures }: {
   visible:        boolean;
   value:          Date | null;
   onConfirm:      (d: Date) => void;
   onDismiss:      () => void;
   deliveryRules?: { weekday: string; cutoffDay?: string | null; cutoffTime?: string | null; cutoffDaysBefore?: number | null }[];
+  closures?:      SupplierClosure[];
 }) {
   const { t, dict } = useI18n();
   const MONTHS = (dict?.mobile?.cart?.datePicker?.months as string[]) || MONTHS_IT;
@@ -287,8 +289,15 @@ function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }
     return selected?.getFullYear() === year && selected?.getMonth() === month && selected?.getDate() === d;
   }
 
+  // Chiusure speciali del fornitore: mai selezionabili.
+  const isClosed = (d: number) => isSupplierClosed(closures, new Date(year, month, d));
+  const hasClosedDays = cells.some((d) => d !== null && isClosed(d));
+  // La data già scelta può essere diventata una chiusura dopo un aggiornamento.
+  const canConfirm = !!selected && !isSupplierClosed(closures, selected);
+
   // Logica di validazione date con delivery rules (stessa del sito web)
   function isAllowed(d: number) {
+    if (isClosed(d)) return false;
     const dt = new Date(year, month, d);
     const now = new Date();
     const dayOfWeek = dt.getDay();
@@ -357,28 +366,36 @@ function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }
             const allowed = isAllowed(d);
             const sel  = isSel(d);
             const tod  = isToday(d);
+            const closed = isClosed(d);
             return (
               <TouchableOpacity
                 key={`d${idx}`}
-                style={[dpStyles.cell, sel && dpStyles.cellSel, !sel && tod && dpStyles.cellToday]}
+                style={[dpStyles.cell, sel && !closed && dpStyles.cellSel, !sel && tod && dpStyles.cellToday]}
                 onPress={() => allowed && setSelected(new Date(year, month, d))}
                 disabled={!allowed}
                 activeOpacity={0.7}
               >
-                <Text style={[dpStyles.cellText, !allowed && dpStyles.cellPast, sel && dpStyles.cellTextSel]}>{d}</Text>
+                <Text style={[dpStyles.cellText, !allowed && dpStyles.cellPast, sel && dpStyles.cellTextSel, closed && dpStyles.cellTextClosed]}>{d}</Text>
               </TouchableOpacity>
             );
           })}
         </View>
 
+        {hasClosedDays && (
+          <View style={dpStyles.legend}>
+            <View style={dpStyles.legendDot} />
+            <Text style={dpStyles.legendText}>{t('mobile.cart.datePicker.closed', 'Fornitore chiuso')}</Text>
+          </View>
+        )}
+
         {/* Confirm */}
         <TouchableOpacity
-          style={[dpStyles.confirmBtn, !selected && dpStyles.confirmBtnDisabled]}
-          disabled={!selected}
+          style={[dpStyles.confirmBtn, !canConfirm && dpStyles.confirmBtnDisabled]}
+          disabled={!canConfirm}
           onPress={() => selected && onConfirm(selected)}
         >
           <Text style={dpStyles.confirmBtnText}>
-            {selected
+            {selected && canConfirm
               ? `${t('mobile.cart.datePicker.confirm', 'Conferma')} – ${selected.getDate().toString().padStart(2,'0')}/${(selected.getMonth()+1).toString().padStart(2,'0')}/${selected.getFullYear()}`
               : t('mobile.cart.datePicker.selectDate', 'Seleziona una data')}
           </Text>
@@ -409,6 +426,10 @@ const dpStyles = StyleSheet.create({
   cellText:     { fontSize: 14, color: COLORS.text },
   cellTextSel:  { color: '#fff', fontWeight: '700' },
   cellPast:     { color: COLORS.border },
+  cellTextClosed: { color: COLORS.error, fontWeight: '700', textDecorationLine: 'line-through' },
+  legend:       { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
+  legendDot:    { width: 7, height: 7, borderRadius: 4, backgroundColor: COLORS.error },
+  legendText:   { fontSize: 12, fontWeight: '600', color: COLORS.textSecondary },
   confirmBtn: {
     marginTop: 14, backgroundColor: '#163a5f', borderRadius: RADIUS.md,
     paddingVertical: 14, alignItems: 'center',
@@ -602,6 +623,11 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
       setShowDatePicker(true);
       return;
     }
+    if (isSupplierClosed(cart.closures, deliveryDate)) {
+      setError(t('mobile.cart.supplierClosedErr', 'Il fornitore è chiuso nella data scelta. Seleziona un altro giorno di consegna.'));
+      setShowDatePicker(true);
+      return;
+    }
     if (previewPending) return;
     if (isBlocked) {
       setError(
@@ -618,7 +644,11 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
       await checkout({ supplierId: cart.supplierId, notes: orderNote, deliveryDate: deliveryDateIso || undefined, locationId: selectedLocationId || undefined });
       setSuccess(true);
       await fetchCarts();
-    } catch (e) { setError(getErrorMessage(e)); }
+    } catch (e) {
+      setError(getErrorMessage(e));
+      // Chiusura inserita dopo il caricamento del carrello: aggiorna il calendario.
+      if ((e as any)?.response?.data?.code === 'SUPPLIER_CLOSED') fetchCarts().catch(() => {});
+    }
     finally { setLoading(false); }
   }
 
@@ -876,6 +906,7 @@ function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocat
         onConfirm={d => { setDeliveryDate(d); setShowDatePicker(false); }}
         onDismiss={() => setShowDatePicker(false)}
         deliveryRules={effectiveRules}
+        closures={cart.closures}
       />
 
       {/* ── Selettore sede di consegna ── */}

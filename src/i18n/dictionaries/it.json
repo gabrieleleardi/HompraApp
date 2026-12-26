@@ -1133,6 +1133,7 @@
       "addAtLeast": "Aggiungi articoli per almeno {{missing}} per procedere.",
       "fixedPerDelivery": "costo fisso per consegna",
       "shippingPreviewErr": "Impossibile calcolare le spese di consegna. Tocca per riprovare.",
+      "supplierClosedErr": "Il fornitore è chiuso nella data scelta. Seleziona un altro giorno di consegna.",
       "selectDateErr": "Seleziona la data di consegna per procedere.",
       "acceptShippingBtn": "Accetta le spese per procedere",
       "acceptShippingFull": "Accetto l'addebito di {{amount}} per le spese di consegna e confermo l'invio dell'ordine.",
@@ -1142,6 +1143,7 @@
         "title": "Data di Consegna",
         "confirm": "Conferma",
         "selectDate": "Seleziona una data",
+        "closed": "Fornitore chiuso",
         "months": [
           "Gennaio",
           "Febbraio",

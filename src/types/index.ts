@@ -1,3 +1,5 @@
+import type { SupplierClosure } from '@/utils/closures';
+
 // ─────────────────────────────────────────────────────────
 // TIPI CONDIVISI — rispecchiano il DB Prisma
 // ─────────────────────────────────────────────────────────
@@ -104,6 +106,7 @@ export interface Cart {
   items:          CartItem[];
   totalCents:     number;
   deliveryRules?: DeliveryRule[];
+  closures?:      SupplierClosure[]; // chiusure speciali del fornitore (server recente)
   discountPercent?:        number;  // sconto applicato sul totale ordine (0-100)
   catalogDiscountPercent?: number;  // sconto applicato sui prezzi di catalogo (0-100)
   // ─── dati commerciali del fornitore per questo buyer ───

@@ -1133,6 +1133,7 @@
       "addAtLeast": "Füge Artikel für mindestens {{missing}} hinzu, um fortzufahren.",
       "fixedPerDelivery": "Fixkosten pro Lieferung",
       "shippingPreviewErr": "Lieferkosten konnten nicht berechnet werden. Tippe, um es erneut zu versuchen.",
+      "supplierClosedErr": "Der Lieferant hat am gewählten Datum geschlossen. Bitte wähle einen anderen Liefertag.",
       "selectDateErr": "Wähle ein Lieferdatum, um fortzufahren.",
       "acceptShippingBtn": "Kosten akzeptieren, um fortzufahren",
       "acceptShippingFull": "Ich akzeptiere die Belastung von {{amount}} für die Lieferkosten und bestätige die Bestellung.",
@@ -1142,6 +1143,7 @@
         "title": "Lieferdatum",
         "confirm": "Bestätigen",
         "selectDate": "Datum auswählen",
+        "closed": "Lieferant geschlossen",
         "months": [
           "Januar",
           "Februar",

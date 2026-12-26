@@ -89,6 +89,7 @@
       "addAtLeast": "Adicione artigos no valor de pelo menos {{missing}} para continuar.",
       "fixedPerDelivery": "custo fixo por entrega",
       "shippingPreviewErr": "Não foi possível calcular os custos de entrega. Toque para tentar novamente.",
+      "supplierClosedErr": "O fornecedor está fechado na data escolhida. Seleciona outro dia de entrega.",
       "selectDateErr": "Seleciona uma data de entrega para continuar.",
       "acceptShippingBtn": "Aceite os custos para continuar",
       "acceptShippingFull": "Aceito o débito de {{amount}} pelos custos de entrega e confirmo o envio da encomenda.",
@@ -98,6 +99,7 @@
         "title": "Data de entrega",
         "confirm": "Confirmar",
         "selectDate": "Selecione uma data",
+        "closed": "Fornecedor fechado",
         "months": [
           "Janeiro",
           "Fevereiro",
