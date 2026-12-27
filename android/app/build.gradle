@@ -98,8 +98,8 @@ android {
         applicationId 'com.hompra.app'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.0.2"
+        versionCode 14
+        versionName "1.1.8"
     }
     signingConfigs {
         debug {
@@ -122,10 +122,12 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
+            // Firma con l'upload keystore (android/keystore.properties, gitignored);
+            // fallback al debug keystore in locale se il file non è presente.
             signingConfig signingConfigs.release.storeFile ? signingConfigs.release : signingConfigs.debug
-            shrinkResources true
-            minifyEnabled true
-            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            shrinkResources (findProperty('android.enableShrinkResourcesInReleaseBuilds')?.toBoolean() ?: false)
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
             crunchPngs (findProperty('android.enablePngCrunchInReleaseBuilds')?.toBoolean() ?: true)
         }
     }

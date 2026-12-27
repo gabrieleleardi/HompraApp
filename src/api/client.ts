@@ -21,6 +21,10 @@ export const apiClient = axios.create({
     'Content-Type': 'application/json',
     'Accept':       'application/json',
     'X-Platform':   'mobile',
+    // Classi di spedizione: questa versione mostra minimi e spese per classe.
+    // Il server blocca al checkout ("aggiorna l'app") le versioni senza
+    // questo header quando il cliente ha minimi separati o costi fissi.
+    'X-Hompra-Shipping': '2',
   },
 });
 

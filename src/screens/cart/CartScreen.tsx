@@ -6,10 +6,13 @@ import {
 import { Ionicons }        from '@expo/vector-icons';
 import { useCart }         from '@/context/CartContext';
 import { checkout }        from '@/api/orders';
+import { getCartShipping } from '@/api/cart';
 import { getErrorMessage } from '@/api/client';
 import { useI18n }         from '@/i18n/I18nContext';
 import { COLORS, SPACING, RADIUS } from '@/constants';
-import type { Cart, CartItem, Availability } from '@/types';
+import type { Cart, CartItem, Availability, BuyerLocation, CartShippingPreview } from '@/types';
+import { pickDeliveryRulesForLocation } from '@/utils/deliveryDays';
+import { isSupplierClosed, type SupplierClosure } from '@/utils/closures';
 import {
   hasSaleMultiple,
   snapQuantityToMultiple,
@@ -18,6 +21,7 @@ import {
   formatPackLabel,
 } from '@/lib/saleMultiple';
 import { useDebouncedQty } from '@/hooks/useDebouncedQty';
+import { orderUnitLabel, priceUnitSuffix, formatKg } from '@/utils/unitDisplay';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 function fmt(cents: number, currency = 'CHF') {
@@ -119,7 +123,11 @@ function CartItemRow({ item, supplierId, catalogDiscountPercent = 0 }: {
     item.quantity,
     (n) => updateItem(item.productId, supplierId, n),
   );
-  const subtotal = price * localQty;
+  // Subtotale riga: per i prodotti a KG usa il peso medio (come il riepilogo e
+  // il backend), altrimenti prezzo × quantità.
+  const isKgRow = item.product.uom?.toUpperCase() === 'KG';
+  const rowWeight = isKgRow ? (item.product.averageWeight || 1.0) : 1.0;
+  const subtotal = Math.round(price * rowWeight * localQty);
 
   // Editing locale della quantità: l'utente può digitare il numero a mano.
   const [editing, setEditing] = useState(false);
@@ -163,7 +171,7 @@ function CartItemRow({ item, supplierId, catalogDiscountPercent = 0 }: {
           <Text style={styles.itemCode}>{t('mobile.cart.code', 'Codice')}: {item.product.code}</Text>
           <View style={styles.itemPriceRow}>
             <Text style={styles.itemUnitPrice}>
-              {fmt(price, item.product.currency)} / {item.product.uom ?? 'PZ'}
+              {fmt(price, item.product.currency)} {priceUnitSuffix(item.product.uom) || `/ ${item.product.uom ?? 'PZ'}`}
             </Text>
             {item.product.customerPriceCents != null && (
               <View style={styles.dedicatoBadge}>
@@ -185,6 +193,11 @@ function CartItemRow({ item, supplierId, catalogDiscountPercent = 0 }: {
         <View style={styles.itemSubtotal}>
           <Text style={styles.subtotalLabel}>{t('mobile.cart.subtotal', 'SUBTOTALE')}</Text>
           <Text style={styles.subtotalValue}>{fmt(subtotal, item.product.currency)}</Text>
+          {isKgRow && (
+            <Text style={styles.itemCode}>
+              {localQty} {orderUnitLabel(item.product)} ≈ {formatKg(rowWeight * localQty)} kg
+            </Text>
+          )}
         </View>
       </View>
 
@@ -236,12 +249,13 @@ const DAYS_HDR  = ['Lu','Ma','Me','Gi','Ve','Sa','Do'];
 const WEEKDAY_MAP: Record<string, number> = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
 const WEEKDAY_REVERSE = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
 
-function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }: {
+function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules, closures }: {
   visible:        boolean;
   value:          Date | null;
   onConfirm:      (d: Date) => void;
   onDismiss:      () => void;
   deliveryRules?: { weekday: string; cutoffDay?: string | null; cutoffTime?: string | null; cutoffDaysBefore?: number | null }[];
+  closures?:      SupplierClosure[];
 }) {
   const { t, dict } = useI18n();
   const MONTHS = (dict?.mobile?.cart?.datePicker?.months as string[]) || MONTHS_IT;
@@ -275,8 +289,15 @@ function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }
     return selected?.getFullYear() === year && selected?.getMonth() === month && selected?.getDate() === d;
   }
 
+  // Chiusure speciali del fornitore: mai selezionabili.
+  const isClosed = (d: number) => isSupplierClosed(closures, new Date(year, month, d));
+  const hasClosedDays = cells.some((d) => d !== null && isClosed(d));
+  // La data già scelta può essere diventata una chiusura dopo un aggiornamento.
+  const canConfirm = !!selected && !isSupplierClosed(closures, selected);
+
   // Logica di validazione date con delivery rules (stessa del sito web)
   function isAllowed(d: number) {
+    if (isClosed(d)) return false;
     const dt = new Date(year, month, d);
     const now = new Date();
     const dayOfWeek = dt.getDay();
@@ -345,28 +366,36 @@ function DatePickerModal({ visible, value, onConfirm, onDismiss, deliveryRules }
             const allowed = isAllowed(d);
             const sel  = isSel(d);
             const tod  = isToday(d);
+            const closed = isClosed(d);
             return (
               <TouchableOpacity
                 key={`d${idx}`}
-                style={[dpStyles.cell, sel && dpStyles.cellSel, !sel && tod && dpStyles.cellToday]}
+                style={[dpStyles.cell, sel && !closed && dpStyles.cellSel, !sel && tod && dpStyles.cellToday]}
                 onPress={() => allowed && setSelected(new Date(year, month, d))}
                 disabled={!allowed}
                 activeOpacity={0.7}
               >
-                <Text style={[dpStyles.cellText, !allowed && dpStyles.cellPast, sel && dpStyles.cellTextSel]}>{d}</Text>
+                <Text style={[dpStyles.cellText, !allowed && dpStyles.cellPast, sel && dpStyles.cellTextSel, closed && dpStyles.cellTextClosed]}>{d}</Text>
               </TouchableOpacity>
             );
           })}
         </View>
 
+        {hasClosedDays && (
+          <View style={dpStyles.legend}>
+            <View style={dpStyles.legendDot} />
+            <Text style={dpStyles.legendText}>{t('mobile.cart.datePicker.closed', 'Fornitore chiuso')}</Text>
+          </View>
+        )}
+
         {/* Confirm */}
         <TouchableOpacity
-          style={[dpStyles.confirmBtn, !selected && dpStyles.confirmBtnDisabled]}
-          disabled={!selected}
+          style={[dpStyles.confirmBtn, !canConfirm && dpStyles.confirmBtnDisabled]}
+          disabled={!canConfirm}
           onPress={() => selected && onConfirm(selected)}
         >
           <Text style={dpStyles.confirmBtnText}>
-            {selected
+            {selected && canConfirm
               ? `${t('mobile.cart.datePicker.confirm', 'Conferma')} – ${selected.getDate().toString().padStart(2,'0')}/${(selected.getMonth()+1).toString().padStart(2,'0')}/${selected.getFullYear()}`
               : t('mobile.cart.datePicker.selectDate', 'Seleziona una data')}
           </Text>
@@ -397,6 +426,10 @@ const dpStyles = StyleSheet.create({
   cellText:     { fontSize: 14, color: COLORS.text },
   cellTextSel:  { color: '#fff', fontWeight: '700' },
   cellPast:     { color: COLORS.border },
+  cellTextClosed: { color: COLORS.error, fontWeight: '700', textDecorationLine: 'line-through' },
+  legend:       { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
+  legendDot:    { width: 7, height: 7, borderRadius: 4, backgroundColor: COLORS.error },
+  legendText:   { fontSize: 12, fontWeight: '600', color: COLORS.textSecondary },
   confirmBtn: {
     marginTop: 14, backgroundColor: '#163a5f', borderRadius: RADIUS.md,
     paddingVertical: 14, alignItems: 'center',
@@ -406,22 +439,42 @@ const dpStyles = StyleSheet.create({
 });
 
 // ─── CartCard ────────────────────────────────────────────────────────────────
-function CartCard({ cart }: { cart: Cart }) {
+function CartCard({ cart, locations = [] }: { cart: Cart; locations?: BuyerLocation[] }) {
   const { clearSupplierCart, fetchCarts } = useCart();
   const { t } = useI18n();
 
   // Checkout state
   const [deliveryDate,    setDeliveryDate]    = useState<Date | null>(null);
   const [showDatePicker,  setShowDatePicker]  = useState(false);
-  const [deliveryAddress, setDeliveryAddress] = useState(t('mobile.cart.mainAddress', 'Sede Principale'));
+  // Sede di consegna scelta (default = sede predefinita, altrimenti la prima).
+  const defaultLocationId = (locations.find(l => l.isDefault) ?? locations[0])?.id ?? null;
+  const [selectedLocationId, setSelectedLocationId] = useState<string | null>(defaultLocationId);
+  const [showLocationPicker, setShowLocationPicker] = useState(false);
+  const selectedLocation = locations.find(l => l.id === selectedLocationId) ?? null;
+  // Giorni di consegna della sede selezionata (fallback Generale).
+  const effectiveRules = pickDeliveryRulesForLocation(cart.deliveryRules, selectedLocationId);
   const [orderNote,       setOrderNote]       = useState('');
   const [acceptShipping,  setAcceptShipping]  = useState(false);
+  // Classi di spedizione: importo accettato (la spunta va rimessa se le spese
+  // cambiano) e anteprima calcolata dal server.
+  const [acceptedAmount,  setAcceptedAmount]  = useState<number | null>(null);
+  const [shippingPreview, setShippingPreview] = useState<CartShippingPreview | null>(null);
+  const [previewFailed,   setPreviewFailed]   = useState(false);
+  const [previewRetry,    setPreviewRetry]    = useState(0);
   const [loading,         setLoading]         = useState(false);
   const [error,           setError]           = useState('');
   const [success,         setSuccess]         = useState(false);
 
+  // Display umano (DD/MM/YYYY) mostrato nel carrello.
   const deliveryDateStr = deliveryDate
     ? `${deliveryDate.getDate().toString().padStart(2,'0')}/${(deliveryDate.getMonth()+1).toString().padStart(2,'0')}/${deliveryDate.getFullYear()}`
+    : '';
+
+  // ISO YYYY-MM-DD per l'API. FIX bug data consegna: prima si inviava
+  // "11/08/2026" (11 agosto) e il web lo leggeva con new Date() come formato
+  // USA MM/DD → 8 novembre. L'ISO è deterministico e coerente col checkout web.
+  const deliveryDateIso = deliveryDate
+    ? `${deliveryDate.getFullYear()}-${(deliveryDate.getMonth()+1).toString().padStart(2,'0')}-${deliveryDate.getDate().toString().padStart(2,'0')}`
     : '';
 
   // Sconti applicati per questo cliente su questo fornitore
@@ -438,10 +491,24 @@ function CartCard({ cart }: { cart: Cart }) {
   // Helper di formattazione legato alla valuta del carrello
   const f = (cents: number) => fmt(cents, currency);
 
-  // Calcolo fiscale per aliquota IVA (replica CartClientWrapper.tsx lato web)
+  // Split pronti / in-arrivo PRIMA del riepilogo: totale, minimo e spese si
+  // calcolano SOLO sui prodotti "pronta consegna". Gli item in arrivo finiscono
+  // in un pre-ordine separato (come fa il backend) e NON entrano nel totale
+  // pagabile né concorrono al minimo/spese.
+  const targetDate = new Date(deliveryDate ?? new Date());
+  targetDate.setHours(0, 0, 0, 0);
+  const availableItems: CartItem[] = [];
+  const preOrderItems: CartItem[] = [];
+  for (const item of cart.items) {
+    if (isProductReady(item.product, targetDate)) availableItems.push(item);
+    else preOrderItems.push(item);
+  }
+
+  // Calcolo fiscale per aliquota IVA (replica CartClientWrapper.tsx lato web).
+  // SOLO sui disponibili: gli in-arrivo non sono in questo ordine.
   const taxBreakdown: Record<number, { taxableCents: number; vatCents: number }> = {};
 
-  cart.items.forEach((item) => {
+  availableItems.forEach((item) => {
     const basePrice = item.product.customerPriceCents ?? item.product.priceCents;
     const hasCatDisc = catalogDiscountPercent > 0 && item.product.customerPriceCents == null;
     const unitPrice = hasCatDisc
@@ -491,22 +558,56 @@ function CartCard({ cart }: { cart: Cart }) {
   const hasMinOrder       = MIN_ORDER > 0;
   const hasShippingOption = SHIPPING  > 0;
   const belowMin          = hasMinOrder && subtotalAfterDiscount > 0 && subtotalAfterDiscount < MIN_ORDER;
-  const shipping          = (belowMin && hasShippingOption) ? SHIPPING : 0;
+
+  // ── Classi di spedizione ──
+  // Con un server recente (cart.shipping presente) le spese le calcola il
+  // server con la stessa logica del checkout: minimo raggruppato o per classe,
+  // costi fissi, merce già ordinata per la stessa data. Si richiedono a ogni
+  // cambio di data o di quantità.
+  const usesServerShipping = !!cart.shipping;
+  const itemsKey = cart.items.map((i) => `${i.productId}:${i.quantity}`).join(',');
+  useEffect(() => {
+    if (!usesServerShipping) return;
+    let cancelled = false;
+    setShippingPreview(null);
+    setPreviewFailed(false);
+    getCartShipping(cart.supplierId, deliveryDateIso || undefined)
+      .then((p) => { if (!cancelled) setShippingPreview(p); })
+      // Errore di rete: resta il calcolo locale, il checkout decide comunque.
+      .catch(() => { if (!cancelled) setPreviewFailed(true); });
+    return () => { cancelled = true; };
+  }, [usesServerShipping, cart.supplierId, deliveryDateIso, itemsKey, previewRetry]);
+
+  const sp = usesServerShipping ? shippingPreview : null;
+  // Minimi per classe o costi fissi: il calcolo locale non li conosce, quindi
+  // senza anteprima del server non si invia (si riprova). Con il solo minimo
+  // raggruppato il calcolo locale è identico a quello del server.
+  const needsServerShipping = !!cart.shipping && (
+    cart.shipping.mode === 'PER_CLASS' ||
+    cart.shipping.classes.some((c) => c.kind === 'FIXED' && c.costCents > 0)
+  );
+  const previewBlocked = previewFailed && needsServerShipping;
+  const previewPending = usesServerShipping && !shippingPreview && (!previewFailed || needsServerShipping);
+  // Righe spese: dal server se disponibili, altrimenti calcolo di sempre.
+  const shippingLines = sp
+    ? sp.lines.map((l, idx) => ({ key: `${l.kind}-${l.shippingClassId ?? 'g'}-${idx}`, label: l.className, amountCents: l.amountCents, fixed: l.kind === 'SHIPPING_FIXED' }))
+    : (belowMin && hasShippingOption ? [{ key: 'legacy', label: null as string | null, amountCents: SHIPPING, fixed: false }] : []);
+  const minChecks = sp
+    ? sp.checks.filter((c) => c.underMin)
+    : (belowMin
+        ? [{ shippingClassId: null, className: null, minCents: MIN_ORDER, reachedCents: subtotalAfterDiscount,
+             missingCents: Math.max(0, MIN_ORDER - subtotalAfterDiscount), underMin: true, costCents: SHIPPING, blocked: !hasShippingOption }]
+        : []);
+  const shipping          = shippingLines.reduce((s, l) => s + l.amountCents, 0);
+  const isBlocked         = minChecks.some((c) => c.blocked);
+  const needsAcceptance   = shipping > 0;
+  const hasAccepted       = sp ? acceptedAmount === shipping : acceptShipping;
   const total             = subtotalAfterDiscount + shipping;
 
-  // Raggruppamento in 2 gruppi (identico al sito web):
-  // PRONTA CONSEGNA = prodotti disponibili alla data selezionata
-  // PRE-ORDINE (IN ARRIVO) = prodotti non ancora disponibili per quella data
-  const targetDate = new Date(deliveryDate ?? new Date());
-  targetDate.setHours(0, 0, 0, 0);
-
-  const availableItems: CartItem[] = [];
-  const preOrderItems: CartItem[] = [];
-  for (const item of cart.items) {
-    if (isProductReady(item.product, targetDate)) availableItems.push(item);
-    else preOrderItems.push(item);
-  }
-
+  // Raggruppamento in 2 gruppi per la visualizzazione (split già calcolato
+  // sopra, prima del riepilogo):
+  //   PRONTA CONSEGNA        = prodotti disponibili alla data selezionata
+  //   PRE-ORDINE (IN ARRIVO) = prodotti non ancora disponibili per quella data
   const grouped = [
     { key: 'AVAILABLE' as Availability,   label: t('mobile.cart.readyDelivery', 'PRONTA CONSEGNA'),        items: availableItems },
     { key: 'COMING_SOON' as Availability, label: t('mobile.cart.preOrder',      'PRE-ORDINE (IN ARRIVO)'), items: preOrderItems },
@@ -522,22 +623,32 @@ function CartCard({ cart }: { cart: Cart }) {
       setShowDatePicker(true);
       return;
     }
-    if (belowMin && !hasShippingOption) {
+    if (isSupplierClosed(cart.closures, deliveryDate)) {
+      setError(t('mobile.cart.supplierClosedErr', 'Il fornitore è chiuso nella data scelta. Seleziona un altro giorno di consegna.'));
+      setShowDatePicker(true);
+      return;
+    }
+    if (previewPending) return;
+    if (isBlocked) {
       setError(
         t('mobile.cart.belowMinNoShipping', "Minimo d'ordine non raggiunto. Aggiungi prodotti per procedere.")
       );
       return;
     }
-    if (belowMin && hasShippingOption && !acceptShipping) {
+    if (needsAcceptance && !hasAccepted) {
       setError(t('mobile.cart.acceptShippingErr', 'Accetta le spese di consegna per procedere.'));
       return;
     }
     setLoading(true); setError('');
     try {
-      await checkout({ supplierId: cart.supplierId, notes: orderNote, deliveryDate: deliveryDateStr || undefined });
+      await checkout({ supplierId: cart.supplierId, notes: orderNote, deliveryDate: deliveryDateIso || undefined, locationId: selectedLocationId || undefined });
       setSuccess(true);
       await fetchCarts();
-    } catch (e) { setError(getErrorMessage(e)); }
+    } catch (e) {
+      setError(getErrorMessage(e));
+      // Chiusura inserita dopo il caricamento del carrello: aggiorna il calendario.
+      if ((e as any)?.response?.data?.code === 'SUPPLIER_CLOSED') fetchCarts().catch(() => {});
+    }
     finally { setLoading(false); }
   }
 
@@ -654,15 +765,19 @@ function CartCard({ cart }: { cart: Cart }) {
             );
           });
         })()}
-        {shipping > 0 && (
-          <View style={styles.summaryRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        {shippingLines.map((l) => (
+          <View key={l.key} style={styles.summaryRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1 }}>
               <Ionicons name="car-outline" size={13} color={COLORS.error} />
-              <Text style={[styles.summaryLabel, { color: COLORS.error }]}>{t('mobile.cart.shippingCost', 'Spese Consegna:')}</Text>
+              <Text style={[styles.summaryLabel, { color: COLORS.error, flexShrink: 1 }]}>
+                {l.label
+                  ? `${t('mobile.cart.shippingCost', 'Spese Consegna:').replace(/:\s*$/, '')} — ${l.label}:`
+                  : t('mobile.cart.shippingCost', 'Spese Consegna:')}
+              </Text>
             </View>
-            <Text style={[styles.summaryValue, { color: COLORS.error }]}>{f(shipping)}</Text>
+            <Text style={[styles.summaryValue, { color: COLORS.error }]}>{f(l.amountCents)}</Text>
           </View>
-        )}
+        ))}
         <View style={[styles.summaryRow, { marginTop: 4 }]}>
           <Text style={styles.totalLabel}>{t('mobile.cart.orderTotal', 'Totale Ordine')}</Text>
           <Text style={styles.totalValue}>{f(total)}</Text>
@@ -672,9 +787,18 @@ function CartCard({ cart }: { cart: Cart }) {
       {/* ── Sede di consegna ── */}
       <View style={styles.checkoutSection}>
         <Text style={styles.checkoutSectionLabel}>{t('mobile.cart.deliveryAddress', 'SEDE DI CONSEGNA')}</Text>
-        <TouchableOpacity style={styles.selectRow}>
-          <Text style={styles.selectValue}>{deliveryAddress}</Text>
-          <Ionicons name="chevron-down" size={16} color={COLORS.textSecondary} />
+        <TouchableOpacity
+          style={styles.selectRow}
+          onPress={() => { if (locations.length > 1) setShowLocationPicker(true); }}
+          activeOpacity={locations.length > 1 ? 0.7 : 1}
+        >
+          <Ionicons name="location-outline" size={16} color={COLORS.textSecondary} />
+          <Text style={[styles.selectValue, !selectedLocation && { color: COLORS.textSecondary }]}>
+            {selectedLocation
+              ? `${selectedLocation.name}${selectedLocation.city ? ` · ${selectedLocation.city}` : ''}`
+              : t('mobile.cart.mainAddress', 'Sede Principale')}
+          </Text>
+          {locations.length > 1 && <Ionicons name="chevron-down" size={16} color={COLORS.textSecondary} />}
         </TouchableOpacity>
 
         <Text style={[styles.checkoutSectionLabel, { marginTop: SPACING.md }]}>{t('mobile.cart.deliveryDate', 'DATA DI CONSEGNA RICHIESTA')}</Text>
@@ -698,29 +822,49 @@ function CartCard({ cart }: { cart: Cart }) {
         />
       </View>
 
-      {/* ── Warning minimo ordine ── */}
-      {belowMin && (
+      {/* ── Warning minimo ordine / spese (una riga per classe) ── */}
+      {(minChecks.length > 0 || needsAcceptance) && (
         <View style={styles.warningBox}>
-          <Text style={styles.warningText}>
-            {t('mobile.cart.minOrder', "Minimo d'ordine:")} <Text style={{ fontWeight: '700' }}>{f(MIN_ORDER)}</Text>.{'\n'}
-            {t('mobile.cart.missing', 'Mancano')} <Text style={{ fontWeight: '700' }}>{f(Math.max(0, MIN_ORDER - subtotalAfterDiscount))}</Text> {hasShippingOption
-              ? t('mobile.cart.forFreeShipping', 'per la spedizione gratuita.')
-              : t('mobile.cart.toReachMin', "per raggiungere il minimo d'ordine.")}
-          </Text>
-          {hasShippingOption && (
+          {minChecks.map((c, idx) => (
+            <Text key={`chk-${c.shippingClassId ?? 'g'}-${idx}`} style={[styles.warningText, { marginBottom: 6 }]}>
+              {c.className ? <Text style={{ fontWeight: '700' }}>{c.className}: </Text> : null}
+              {t('mobile.cart.minOrder', "Minimo d'ordine:")} <Text style={{ fontWeight: '700' }}>{f(c.minCents)}</Text>.{'\n'}
+              {c.blocked
+                ? t('mobile.cart.addAtLeast', 'Aggiungi articoli per almeno {{missing}} per procedere.').replace('{{missing}}', f(c.missingCents))
+                : <>{t('mobile.cart.missing', 'Mancano')} <Text style={{ fontWeight: '700' }}>{f(c.missingCents)}</Text> {t('mobile.cart.forFreeShipping', 'per la spedizione gratuita.')}</>}
+            </Text>
+          ))}
+          {shippingLines.filter((l) => l.fixed).map((l) => (
+            <Text key={`fx-${l.key}`} style={[styles.warningText, { marginBottom: 6 }]}>
+              {l.label ? <Text style={{ fontWeight: '700' }}>{l.label}: </Text> : null}
+              {t('mobile.cart.fixedPerDelivery', 'costo fisso per consegna')} <Text style={{ fontWeight: '700' }}>{f(l.amountCents)}</Text>.
+            </Text>
+          ))}
+          {needsAcceptance && !isBlocked && (
             <View style={styles.acceptRow}>
               <Switch
-                value={acceptShipping}
-                onValueChange={setAcceptShipping}
+                value={hasAccepted}
+                onValueChange={(v) => {
+                  setAcceptShipping(v);
+                  setAcceptedAmount(v ? shipping : null);
+                }}
                 trackColor={{ false: '#fecaca', true: COLORS.primary }}
-                thumbColor={acceptShipping ? '#fff' : '#f4f4f4'}
+                thumbColor={hasAccepted ? '#fff' : '#f4f4f4'}
               />
               <Text style={styles.acceptText}>
-                {t('mobile.cart.acceptShipping1', "Accetto l'addebito di")} <Text style={{ fontWeight: '700' }}>{f(SHIPPING)}</Text> {t('mobile.cart.acceptShipping2', "per le spese di consegna e confermo l'invio dell'ordine.")}
+                {t('mobile.cart.acceptShipping1', "Accetto l'addebito di")} <Text style={{ fontWeight: '700' }}>{f(shipping)}</Text> {t('mobile.cart.acceptShipping2', "per le spese di consegna e confermo l'invio dell'ordine.")}
               </Text>
             </View>
           )}
         </View>
+      )}
+
+      {previewBlocked && (
+        <TouchableOpacity style={styles.errorBox} onPress={() => setPreviewRetry((n) => n + 1)} activeOpacity={0.7}>
+          <Text style={styles.errorText}>
+            {t('mobile.cart.shippingPreviewErr', 'Impossibile calcolare le spese di consegna. Tocca per riprovare.')}
+          </Text>
+        </TouchableOpacity>
       )}
 
       {!!error && (
@@ -732,9 +876,9 @@ function CartCard({ cart }: { cart: Cart }) {
       {/* ── Bottone conferma ── */}
       <View style={styles.submitWrap}>
         {(() => {
-          const blockedNoShipping  = belowMin && !hasShippingOption;
-          const blockedNotAccepted = belowMin && hasShippingOption && !acceptShipping;
-          const isDisabled = loading || blockedNoShipping || blockedNotAccepted;
+          const blockedNoShipping  = isBlocked;
+          const blockedNotAccepted = needsAcceptance && !hasAccepted;
+          const isDisabled = loading || previewPending || blockedNoShipping || blockedNotAccepted;
           const label = blockedNoShipping
             ? t('mobile.cart.minOrderNotReached', "Minimo d'ordine non raggiunto")
             : blockedNotAccepted
@@ -761,15 +905,86 @@ function CartCard({ cart }: { cart: Cart }) {
         value={deliveryDate}
         onConfirm={d => { setDeliveryDate(d); setShowDatePicker(false); }}
         onDismiss={() => setShowDatePicker(false)}
-        deliveryRules={cart.deliveryRules}
+        deliveryRules={effectiveRules}
+        closures={cart.closures}
+      />
+
+      {/* ── Selettore sede di consegna ── */}
+      <LocationPickerModal
+        visible={showLocationPicker}
+        locations={locations}
+        selectedId={selectedLocationId}
+        onSelect={(id) => {
+          setShowLocationPicker(false);
+          if (id !== selectedLocationId) {
+            setSelectedLocationId(id);
+            setDeliveryDate(null); // i giorni validi cambiano: l'utente ri-sceglie
+          }
+        }}
+        onDismiss={() => setShowLocationPicker(false)}
       />
     </View>
   );
 }
 
+// ─── LocationPickerModal ──────────────────────────────────────────────────────
+function LocationPickerModal({ visible, locations, selectedId, onSelect, onDismiss }: {
+  visible: boolean;
+  locations: BuyerLocation[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onDismiss: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onDismiss}>
+      <TouchableOpacity style={dpStyles.overlay} activeOpacity={1} onPress={onDismiss} />
+      <View style={dpStyles.sheet}>
+        <View style={dpStyles.sheetHeader}>
+          <Text style={dpStyles.sheetTitle}>{t('mobile.cart.deliveryAddress', 'SEDE DI CONSEGNA')}</Text>
+          <TouchableOpacity onPress={onDismiss}>
+            <Ionicons name="close" size={22} color={COLORS.textSecondary} />
+          </TouchableOpacity>
+        </View>
+        <ScrollView style={{ maxHeight: 360 }}>
+          {locations.map((loc) => {
+            const active = loc.id === selectedId;
+            return (
+              <TouchableOpacity
+                key={loc.id}
+                style={{
+                  flexDirection: 'row', alignItems: 'center', gap: 12,
+                  paddingVertical: 14, paddingHorizontal: 4,
+                  borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
+                }}
+                onPress={() => onSelect(loc.id)}
+                activeOpacity={0.7}
+              >
+                <Ionicons
+                  name={active ? 'radio-button-on' : 'radio-button-off'}
+                  size={20}
+                  color={active ? COLORS.primary : COLORS.textSecondary}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 15, fontWeight: '700', color: COLORS.text }}>{loc.name}</Text>
+                  {(loc.address || loc.city) && (
+                    <Text style={{ fontSize: 12, color: COLORS.textSecondary, marginTop: 2 }}>
+                      {[loc.address, loc.postalCode, loc.city].filter(Boolean).join(' · ')}
+                    </Text>
+                  )}
+                </View>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
 // ─── CartScreen ──────────────────────────────────────────────────────────────
 export default function CartScreen() {
-  const { carts, isLoading, fetchCarts } = useCart();
+  const { carts, locations, isLoading, fetchCarts } = useCart();
   const { t } = useI18n();
 
   useEffect(() => { fetchCarts(); }, [fetchCarts]);
@@ -791,7 +1006,7 @@ export default function CartScreen() {
           <Text style={styles.emptySubtitle}>{t('mobile.cart.emptySub', 'Aggiungi prodotti dal catalogo')}</Text>
         </View>
       ) : (
-        carts.map(cart => <CartCard key={cart.id} cart={cart} />)
+        carts.map(cart => <CartCard key={cart.id} cart={cart} locations={locations} />)
       )}
     </ScrollView>
   );

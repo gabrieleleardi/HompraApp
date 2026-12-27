@@ -1,3 +1,5 @@
+import type { SupplierClosure } from '@/utils/closures';
+
 // ─────────────────────────────────────────────────────────
 // TIPI CONDIVISI — rispecchiano il DB Prisma
 // ─────────────────────────────────────────────────────────
@@ -34,6 +36,14 @@ export interface Supplier {
 
 export type Availability = 'AVAILABLE' | 'COMING_SOON' | 'ON_ORDER' | 'WEEKLY_RESTOCK';
 
+// F-20 · attributo strutturato della scheda prodotto (etichetta)
+export interface ProductAttribute {
+  key:     string;
+  label:   string;
+  value:   string;
+  visible: boolean;
+}
+
 export interface Product {
   id:           string;
   code:         string;
@@ -55,7 +65,11 @@ export interface Product {
   expectedArrival?:  string | null;  // data attesa ISO (COMING_SOON)
   taxRate?:          number | null;  // aliquota IVA (es. 2.6, 8.1)
   averageWeight?:    number | null;  // peso medio per unità (per prodotti a KG)
+  orderUnit?:        string | null;  // unità d'ordine (PZ/CONF) per prodotti a kg (prezzo al kg)
+  saleMultiple?:     number | null;  // F-18 · null = vendita libera, >=2 = vincolo cartone
   customerPriceCents?: number | null; // prezzo dedicato se presente
+  attributes?:       ProductAttribute[]; // F-20 · etichette strutturate visibili
+  isFavorite?:       boolean;         // F-21 · preferito del buyer
 }
 
 export interface CartItem {
@@ -63,7 +77,7 @@ export interface CartItem {
   productId: string;
   quantity:  number;
   notes?:    string | null;
-  product:   Pick<Product, 'id' | 'code' | 'name' | 'uom' | 'priceCents' | 'imageUrl' | 'currency' | 'availability' | 'isPromo' | 'cutoffTime' | 'restockRulesJson' | 'leadTimeDays' | 'expectedArrival' | 'taxRate' | 'averageWeight'> & {
+  product:   Pick<Product, 'id' | 'code' | 'name' | 'uom' | 'priceCents' | 'imageUrl' | 'currency' | 'availability' | 'isPromo' | 'cutoffTime' | 'restockRulesJson' | 'leadTimeDays' | 'expectedArrival' | 'taxRate' | 'averageWeight' | 'orderUnit' | 'saleMultiple'> & {
     customerPriceCents?: number | null;
   };
 }
@@ -73,6 +87,16 @@ export interface DeliveryRule {
   cutoffDay?:       string | null;
   cutoffTime?:      string | null;
   cutoffDaysBefore?: number | null;
+  buyerLocationId?: string | null; // sede a cui si applica; null = set Generale
+}
+
+export interface BuyerLocation {
+  id:         string;
+  name:       string;
+  address?:   string | null;
+  city?:      string | null;
+  postalCode?: string | null;
+  isDefault?: boolean;
 }
 
 export interface Cart {
@@ -82,6 +106,7 @@ export interface Cart {
   items:          CartItem[];
   totalCents:     number;
   deliveryRules?: DeliveryRule[];
+  closures?:      SupplierClosure[]; // chiusure speciali del fornitore (server recente)
   discountPercent?:        number;  // sconto applicato sul totale ordine (0-100)
   catalogDiscountPercent?: number;  // sconto applicato sui prezzi di catalogo (0-100)
   // ─── dati commerciali del fornitore per questo buyer ───
@@ -89,6 +114,49 @@ export interface Cart {
   taxMode?:            TaxMode;  // 'NET' (imponibile + IVA) | 'GROSS' (IVA inclusa)
   minOrderCents?:      number;   // minimo ordine del cliente
   shippingCostCents?:  number;   // spese di spedizione se sotto minimo
+  // Classi di spedizione (server recente). Se presente, le spese si leggono da
+  // GET /cart/shipping invece di calcolarle qui.
+  shipping?:           ShippingConfig | null;
+}
+
+export interface ShippingConfig {
+  mode:             'GROUPED' | 'PER_CLASS';
+  groupedMinCents:  number;
+  groupedCostCents: number;
+  classes: Array<{
+    id:        string;
+    name:      string;
+    kind:      'THRESHOLD' | 'FIXED';
+    isDefault: boolean;
+    countsTowardGroupedMin: boolean;
+    minCents:  number;
+    costCents: number;
+  }>;
+}
+
+export interface ShippingMinCheck {
+  shippingClassId: string | null;
+  className:       string | null;  // null = minimo raggruppato
+  minCents:        number;
+  reachedCents:    number;
+  missingCents:    number;
+  underMin:        boolean;
+  costCents:       number;
+  blocked:         boolean;        // minimo non raggiunto e nessuna spesa → non inviabile
+}
+
+export interface CartShippingPreview {
+  config: ShippingConfig;
+  lines: Array<{
+    kind:            'SHIPPING_MIN' | 'SHIPPING_FIXED';
+    shippingClassId: string | null;
+    className:       string | null;
+    amountCents:     number;
+  }>;
+  checks:             ShippingMinCheck[];
+  blocked:            boolean;
+  isUnderMin:         boolean;
+  shippingTotalCents: number;
 }
 
 export type OrderStatus =
@@ -120,10 +188,45 @@ export interface Order {
   currency:        string;
   notes?:          string | null;
   deliveryDateText?: string | null;
+  // F-17b · data consegna confermata dal fornitore (ISO) + nota motivazione
+  confirmedDeliveryDate?: string | null;
+  confirmedDeliveryNote?: string | null;
+  requestedDate?:         string | null;
   createdAt:       string;
   updatedAt:       string;
   items:           OrderItem[];
   supplier:        Pick<Supplier, 'id' | 'name' | 'slug' | 'imageUrl'>;
+}
+
+// ─── Notifiche ───────────────────────────────────────────
+
+export type NotificationType =
+  | 'ORDER_CONFIRMED'
+  | 'ORDER_SHIPPED'
+  | 'ORDER_DELIVERED'
+  | 'ORDER_CANCELLED'
+  | 'ORDER_RECEIVED'
+  | 'CONNECTION_APPROVED'
+  | 'CONNECTION_REQUEST'
+  | 'SECURITY_ALERT'
+  | 'GENERIC'
+  | string;
+
+export interface AppNotification {
+  id:        string;
+  type:      NotificationType;
+  title:     string;
+  message:   string;
+  link?:     string | null;
+  payload?:  any | null;
+  readAt?:   string | null;
+  createdAt: string;
+}
+
+export interface NotificationsResponse {
+  notifications: AppNotification[];
+  total:         number;
+  unreadCount:   number;
 }
 
 // ─── Risposte API ────────────────────────────────────────
@@ -149,6 +252,7 @@ export interface CatalogResponse {
 
 export interface CartResponse {
   carts: Cart[];
+  locations?: BuyerLocation[]; // sedi di consegna del buyer (destinazioni)
 }
 
 export interface OrdersResponse {
